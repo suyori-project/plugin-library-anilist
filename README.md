@@ -4,12 +4,13 @@ Official AniList library synchronization plugin for [Suyori](https://github.com/
 
 `suyori-plugin-library-anilist` bridges AniList's GraphQL API and OAuth 2.0 linking flow to Suyori's `LibraryPluginService` ConnectRPC contract for the `Anime` domain.
 
-## Capabilities
+## Sync behavior
 
-- **Full Native Status Mapping**: Maps all six canonical watch statuses (`Watching`, `Rewatching` ↔ `REPEATING`, `Paused`, `Completed`, `Plan to Watch` ↔ `PLANNING`, `Dropped`).
-- **Pull, Delta, Push, and Delete**: Fetches `MediaListCollection` entries (`POINT_100` normalized scores, rewatch counts, notes, private flag, custom lists, fuzzy start/completion dates), queries activity watermarks, filters timestamp deltas, and runs `SaveMediaListEntry` / `DeleteMediaListEntry` mutations.
-- **OAuth 2.0 Account Linking**: Builds AniList authorization URLs and exchanges authorization codes using a `file://`-mounted client secret.
-- **Live Rate-Limit Reporting**: Exposes AniList's `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers through `GetRateLimitStatus`.
+The plugin links an AniList account with OAuth 2.0 and checks the authenticated viewer before reading the Anime collection. It reads every chunk and includes titles that appear only in custom lists. Each entry keeps its status, progress, rewatch count, score, notes, privacy setting, lists and available dates.
+
+AniList does not provide deletion records. `ListRemoteDelta` returns a complete snapshot so Core can compare it with the previous one. The plugin rejects incomplete pages, conflicting copies of an entry and collections that reach [AniList's 11,000-entry visibility limit](https://docs.anilist.co/guide/graphql/queries/media-list). A failed read must leave the last successful snapshot intact.
+
+An explicit zero score, empty or null note, or empty list membership signals a removal. An omitted field carries no instruction to clear it. Updates and deletions accept only AniList Anime identifiers. The plugin reports live quota information through `GetRateLimitStatus`.
 
 ## Configuration
 
@@ -34,4 +35,9 @@ Official AniList library synchronization plugin for [Suyori](https://github.com/
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
+cargo deny check
+docker build -t local/ani-list:verify .
+python3 tests/snapshot_container.py local/ani-list:verify
 ```
+
+The container check uses Linux host networking with both listeners bound to loopback. It supplies generated test entries and an ephemeral test credential. See [the fixture notes](tests/fixtures/README.md) for the public schema and anonymous error captures.

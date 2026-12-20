@@ -10,5 +10,20 @@ jobs:
   rust:
     uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
 
+  snapshots:
+    name: Container conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build the release image
+        run: docker build -t local/ani-list:verify .
+      - name: Test authenticated snapshots, error handling and restart
+        run: python3 tests/snapshot_container.py local/ani-list:verify
+
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 pub mod client;
+mod collection;
 pub mod config;
 pub mod graphql;
 mod library_service;

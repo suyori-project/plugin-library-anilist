@@ -140,6 +140,11 @@ impl LibraryPluginService for AniListLibraryPlugin {
             .into_option()
             .ok_or_else(|| ConnectError::unauthenticated("TrackerAuthContext is required"))?;
 
+        if !req.page_token.is_empty() {
+            return Err(ConnectError::invalid_argument(
+                "AniList snapshots do not use delta page tokens",
+            ));
+        }
         let since_ts: i64 = if req.since_cursor.trim().is_empty() {
             0
         } else {
@@ -239,6 +244,10 @@ impl LibraryPluginService for AniListLibraryPlugin {
         let mut cached_viewer_id: Option<i64> = None;
         let mut deleted_external_ids = Vec::new();
 
+        // Reject the whole request before any writes if a caller mixed providers.
+        for external_id in &req.external_ids {
+            crate::mapper::anilist_id(external_id, true).map_err(map_anilist_error)?;
+        }
         for external_id in &req.external_ids {
             if !external_id.provider.eq_ignore_ascii_case("anilist_entry")
                 && cached_viewer_id.is_none()
@@ -293,11 +302,12 @@ impl LibraryPluginService for AniListLibraryPlugin {
             .map_err(map_anilist_error)?;
 
         let ctx = self.graphql_ctx(Some(&token.access_token))?;
-        let account_handle = match client::fetch_viewer(&ctx).await {
-            Ok((_id, Some(name), _)) if !name.trim().is_empty() => name,
-            Ok((id, _, _)) => id.to_string(),
-            Err(_) => String::new(),
-        };
+        let (id, name, _) = client::fetch_viewer(&ctx)
+            .await
+            .map_err(map_anilist_error)?;
+        let account_handle = name
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| id.to_string());
 
         let expires_at = expires_at_from_delta(token.expires_in)
             .map(MessageField::some)

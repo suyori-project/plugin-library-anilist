@@ -52,6 +52,24 @@ pub fn expires_at_from_delta(expires_in: Option<u64>) -> Option<Timestamp> {
     })
 }
 
+pub(crate) fn anilist_id(ext: &ExternalId, allow_entry: bool) -> Result<i64, AniListError> {
+    if ext.domain != EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME)
+        || !(ext.provider.eq_ignore_ascii_case(ANILIST_PROVIDER)
+            || allow_entry && ext.provider.eq_ignore_ascii_case("anilist_entry"))
+    {
+        return Err(AniListError::InvalidArgument(
+            "expected an AniList anime ID".into(),
+        ));
+    }
+    ext.value
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .map(i64::from)
+        .ok_or_else(|| AniListError::InvalidArgument("expected a positive AniList ID".into()))
+}
+
 /// Build GraphQL variables for `SaveMediaListEntry`, honoring explicit clear flags.
 pub(crate) fn build_save_entry_variables(
     entry: &RemoteLibraryEntry,
@@ -59,9 +77,7 @@ pub(crate) fn build_save_entry_variables(
     let ext = entry.external_id.as_option().ok_or_else(|| {
         AniListError::InvalidArgument("RemoteLibraryEntry missing external_id".into())
     })?;
-    let media_id: i64 = ext.value.trim().parse().map_err(|_| {
-        AniListError::InvalidArgument(format!("non-numeric AniList media_id `{}`", ext.value))
-    })?;
+    let media_id = anilist_id(ext, false)?;
 
     let status_enum = match entry.status {
         EnumValue::Known(s) => s,
@@ -121,32 +137,26 @@ pub(crate) fn build_save_entry_variables(
 pub(crate) fn map_entry_to_proto(
     node: &AniListEntryNode,
     custom_lists: Vec<String>,
-) -> RemoteLibraryEntry {
-    let score_normalized = node.score.and_then(|raw| {
-        if raw > 0.0 {
-            let rounded = raw.round();
-            if (0.0..=100.0).contains(&rounded) {
-                Some(rounded as u32)
-            } else {
-                Some(100)
-            }
-        } else {
-            None
-        }
-    });
+) -> Result<RemoteLibraryEntry, AniListError> {
+    let status = anilist_status_to_watch_status(node.status.as_deref());
+    if node.id <= 0
+        || node.media_id <= 0
+        || status == WatchStatus::WATCH_STATUS_UNSPECIFIED
+        || node.updated_at <= 0
+    {
+        return Err(AniListError::Upstream("incomplete AniList entry".into()));
+    }
+    if node.score.is_some_and(|v| !(0.0..=100.0).contains(&v)) {
+        return Err(AniListError::Upstream("invalid AniList score".into()));
+    }
+    let score_normalized = node
+        .score
+        .filter(|v| *v > 0.0)
+        .map(|v| v.round().max(1.0) as u32);
 
     let started_at = node.started_at.as_ref().and_then(fuzzy_date_to_timestamp);
     let completed_at = node.completed_at.as_ref().and_then(fuzzy_date_to_timestamp);
-    let updated_at = node
-        .updated_at
-        .filter(|&ts| ts > 0)
-        .map(|seconds| Timestamp {
-            seconds,
-            nanos: 0,
-            ..Default::default()
-        });
-
-    RemoteLibraryEntry {
+    Ok(RemoteLibraryEntry {
         external_id: MessageField::some(ExternalId {
             provider: ANILIST_PROVIDER.to_owned(),
             domain: EnumValue::from(MediaDomain::MEDIA_DOMAIN_ANIME),
@@ -155,56 +165,70 @@ pub(crate) fn map_entry_to_proto(
             source_plugin_id: PLUGIN_ID.to_owned(),
             ..Default::default()
         }),
-        status: EnumValue::from(anilist_status_to_watch_status(node.status.as_deref())),
-        progress_count: node.progress.unwrap_or(0),
+        status: EnumValue::from(status),
+        progress_count: node.progress,
         watched_episodes: Vec::new(),
-        rewatch_count: node.repeat.unwrap_or(0),
+        rewatch_count: node.repeat,
         score_normalized,
+        clear_score: node.score == Some(0.0),
+        clear_notes: node.notes.as_ref().is_some_and(String::is_empty),
+        clear_custom_lists: node.custom_lists.is_some() && custom_lists.is_empty(),
         started_at: started_at
             .map(MessageField::some)
             .unwrap_or_else(MessageField::none),
         completed_at: completed_at
             .map(MessageField::some)
             .unwrap_or_else(MessageField::none),
-        updated_at: updated_at
-            .map(MessageField::some)
-            .unwrap_or_else(MessageField::none),
+        updated_at: MessageField::some(Timestamp {
+            seconds: node.updated_at,
+            ..Default::default()
+        }),
         notes: node.notes.clone().unwrap_or_default(),
-        is_private: node.private.unwrap_or(false),
+        is_private: node.private,
         custom_lists,
         remote_entry_id: node.id.to_string(),
         ..Default::default()
-    }
+    })
 }
 
-pub(crate) fn extract_custom_lists(raw: Option<&Value>) -> Vec<String> {
-    let mut names = Vec::new();
+pub(crate) fn extract_custom_lists(raw: Option<&Value>) -> Result<Vec<String>, AniListError> {
+    let invalid = || AniListError::Upstream("invalid AniList custom lists".into());
+    let mut names = std::collections::BTreeSet::new();
+    let mut add = |name: &str, enabled: bool| -> Result<(), AniListError> {
+        if name.trim().is_empty() || name.len() > 256 {
+            return Err(invalid());
+        }
+        if enabled {
+            names.insert(name.to_owned());
+        }
+        Ok(())
+    };
     match raw {
         Some(Value::Array(items)) => {
             for item in items {
-                if let Some(obj) = item.as_object()
-                    && obj.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-                    && let Some(name) = obj.get("name").and_then(Value::as_str)
-                    && !name.trim().is_empty()
-                {
-                    names.push(name.to_owned());
-                } else if let Some(name) = item.as_str()
-                    && !name.trim().is_empty()
-                {
-                    names.push(name.to_owned());
+                match item {
+                    Value::String(name) => add(name, true)?,
+                    Value::Object(obj) => add(
+                        obj.get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(invalid)?,
+                        obj.get("enabled")
+                            .and_then(Value::as_bool)
+                            .ok_or_else(invalid)?,
+                    )?,
+                    _ => return Err(invalid()),
                 }
             }
         }
         Some(Value::Object(map)) => {
             for (name, enabled) in map {
-                if enabled.as_bool().unwrap_or(false) && !name.trim().is_empty() {
-                    names.push(name.clone());
-                }
+                add(name, enabled.as_bool().ok_or_else(invalid)?)?;
             }
         }
-        _ => {}
+        None => {}
+        _ => return Err(invalid()),
     }
-    names
+    Ok(names.into_iter().collect())
 }
 
 pub(crate) fn fuzzy_date_to_timestamp(fuzzy: &FuzzyDate) -> Option<Timestamp> {
