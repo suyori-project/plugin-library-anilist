@@ -1,0 +1,44 @@
+{
+  "collection": [
+    "lists",
+    "user",
+    "hasNextChunk"
+  ],
+  "group": [
+    "entries",
+    "name",
+    "isCustomList",
+    "isSplitCompletedList",
+    "status"
+  ],
+  "entry": [
+    "id",
+    "userId",
+    "mediaId",
+    "status",
+    "score",
+    "progress",
+    "progressVolumes",
+    "repeat",
+    "priority",
+    "private",
+    "notes",
+    "hiddenFromStatusLists",
+    "customLists",
+    "advancedScores",
+    "startedAt",
+    "completedAt",
+    "updatedAt",
+    "createdAt",
+    "media",
+    "user"
+  ],
+  "arguments": {
+    "score": [
+      "format"
+    ],
+    "customLists": [
+      "asArray"
+    ]
+  }
+}

@@ -41,6 +41,7 @@ impl AniListLibraryPlugin {
     pub fn new(config: AniListLibraryConfig) -> Self {
         let manifest = build_manifest(&config);
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout)
             .user_agent(format!(
                 "suyori-plugin-library-anilist/{}",

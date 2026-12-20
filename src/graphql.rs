@@ -124,9 +124,7 @@ pub(crate) struct CollectionQueryData {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MediaListCollectionNode {
-    #[serde(default)]
     pub(crate) has_next_chunk: bool,
-    #[serde(default)]
     pub(crate) lists: Vec<MediaListGroupNode>,
 }
 
@@ -135,30 +133,29 @@ pub(crate) struct MediaListCollectionNode {
 pub(crate) struct MediaListGroupNode {
     #[serde(default)]
     pub(crate) name: Option<String>,
-    #[serde(default)]
     pub(crate) is_custom_list: bool,
-    #[serde(default)]
     pub(crate) entries: Vec<AniListEntryNode>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+// A requested, explicitly null note is empty. An absent field has unknown state.
+fn read_notes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(Option::<String>::deserialize(d)?.unwrap_or_default()))
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AniListEntryNode {
     pub(crate) id: i64,
     pub(crate) media_id: i64,
     pub(crate) status: Option<String>,
-    #[serde(default)]
-    pub(crate) progress: Option<u32>,
-    #[serde(default)]
-    pub(crate) repeat: Option<u32>,
+    pub(crate) progress: u32,
+    pub(crate) repeat: u32,
     #[serde(default)]
     pub(crate) score: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_notes")]
     pub(crate) notes: Option<String>,
-    #[serde(default)]
-    pub(crate) private: Option<bool>,
-    #[serde(default)]
-    pub(crate) updated_at: Option<i64>,
+    pub(crate) private: bool,
+    pub(crate) updated_at: i64,
     #[serde(default)]
     pub(crate) started_at: Option<FuzzyDate>,
     #[serde(default)]
@@ -214,7 +211,7 @@ pub async fn execute_graphql<T: for<'de> Deserialize<'de>>(
     let response = req
         .send()
         .await
-        .map_err(|err| AniListError::Upstream(format!("GraphQL request failed: {err}")))?;
+        .map_err(|_| AniListError::Upstream("GraphQL request failed".into()))?;
 
     let status = response.status();
     let is_rate_limited = status.as_u16() == 429;
@@ -255,31 +252,50 @@ pub async fn execute_graphql<T: for<'de> Deserialize<'de>>(
         )));
     }
 
-    let envelope: GraphQlEnvelope<T> = response
-        .json()
+    let mut response = response;
+    let mut payload = Vec::new();
+    const MAX_GRAPHQL_BYTES: usize = 8 * 1024 * 1024;
+    while let Some(bytes) = response
+        .chunk()
         .await
-        .map_err(|err| AniListError::Upstream(format!("invalid AniList GraphQL JSON: {err}")))?;
+        .map_err(|_| AniListError::Upstream("could not read GraphQL response".into()))?
+    {
+        if bytes.len() > MAX_GRAPHQL_BYTES - payload.len() {
+            return Err(AniListError::Upstream("GraphQL response too large".into()));
+        }
+        payload.extend_from_slice(&bytes);
+    }
+    let envelope: GraphQlEnvelope<T> = serde_json::from_slice(&payload)
+        .map_err(|_| AniListError::Upstream("invalid AniList GraphQL response".into()))?;
 
     if !envelope.errors.is_empty() {
-        if let Some(err) = envelope
+        if envelope
             .errors
             .iter()
-            .find(|e| matches!(e.status, Some(401 | 403)))
+            .any(|e| matches!(e.status, Some(401 | 403)))
         {
-            return Err(AniListError::Unauthenticated(err.message.clone()));
+            return Err(AniListError::Unauthenticated(
+                "AniList rejected credentials".into(),
+            ));
         }
-        if let Some(err) = envelope.errors.iter().find(|e| e.status == Some(429)) {
-            return Err(AniListError::RateLimited(err.message.clone()));
+        if envelope.errors.iter().any(|e| e.status == Some(429)) {
+            return Err(AniListError::RateLimited(
+                "AniList rate limited the request".into(),
+            ));
         }
-        if let Some(err) = envelope
-            .errors
-            .iter()
-            .find(|e| e.status == Some(404) || e.message.to_ascii_lowercase().contains("not found"))
-        {
-            return Err(AniListError::NotFound(err.message.clone()));
+        if envelope.errors.iter().all(|e| {
+            e.status == Some(404)
+                || (e.status.is_none()
+                    && e.message
+                        .trim()
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case("not found"))
+        }) {
+            return Err(AniListError::NotFound("AniList entry not found".into()));
         }
-        let messages: Vec<String> = envelope.errors.into_iter().map(|e| e.message).collect();
-        return Err(AniListError::Upstream(messages.join("; ")));
+        return Err(AniListError::Upstream(
+            "AniList returned GraphQL errors".into(),
+        ));
     }
 
     envelope.data.ok_or_else(|| {

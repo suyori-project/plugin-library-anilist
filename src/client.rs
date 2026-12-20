@@ -1,15 +1,14 @@
 //! High-level AniList GraphQL library operations (watermark, chunked collection, upsert, delete).
 
-use std::collections::{BTreeMap, BTreeSet};
+pub use crate::collection::fetch_media_list_collection;
 
 use serde_json::{Map, Value, json};
 use suyori_contracts::suyori::common::v1::ExternalId;
 use suyori_contracts::suyori::plugin::v1::RemoteLibraryEntry;
 
 use crate::graphql::{
-    AniListEntryNode, AniListError, CollectionQueryData, DeleteEntryMutationData, GraphQlContext,
-    LatestListQueryData, LookupEntryQueryData, SaveEntryMutationData, ViewerQueryData,
-    execute_graphql,
+    AniListError, DeleteEntryMutationData, GraphQlContext, LatestListQueryData,
+    LookupEntryQueryData, SaveEntryMutationData, ViewerQueryData, execute_graphql,
 };
 use crate::mapper::{build_save_entry_variables, extract_custom_lists, map_entry_to_proto};
 
@@ -20,7 +19,12 @@ pub const MAX_COLLECTION_CHUNKS: u32 = 100;
 
 /// Lightweight health ping verifying GraphQL endpoint reachability.
 pub async fn ping_graphql(ctx: &GraphQlContext<'_>) -> Result<(), AniListError> {
-    let _data: Value = execute_graphql(ctx, "query HealthPing { __typename }", json!({})).await?;
+    let data: Value = execute_graphql(ctx, "query HealthPing { __typename }", json!({})).await?;
+    if data["__typename"] != "Query" {
+        return Err(AniListError::Upstream(
+            "invalid GraphQL health response".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -45,6 +49,11 @@ pub async fn fetch_viewer(
     let viewer = data.viewer.ok_or_else(|| {
         AniListError::Unauthenticated("AniList Viewer query returned no authenticated user".into())
     })?;
+    if viewer.id <= 0 {
+        return Err(AniListError::Unauthenticated(
+            "invalid AniList viewer".into(),
+        ));
+    }
     Ok((viewer.id, viewer.name, viewer.updated_at))
 }
 
@@ -102,108 +111,6 @@ pub async fn fetch_activity_watermark(
     }
 
     Ok(watermark)
-}
-
-/// Fetch all Anime `MediaListCollection` chunks for an AniList user.
-///
-/// Paginates `chunk = 1, 2, ...` (`perChunk: 500`) until `hasNextChunk == false` so libraries
-/// exceeding AniList's 500-entry chunk limit are returned completely without truncation.
-pub async fn fetch_media_list_collection(
-    ctx: &GraphQlContext<'_>,
-    account_handle: &str,
-) -> Result<(Vec<RemoteLibraryEntry>, i64), AniListError> {
-    let (user_id_opt, user_name_opt, _) = resolve_user_target(ctx, account_handle).await?;
-
-    const QUERY: &str = r#"query AnimeLibrary($userId: Int, $userName: String, $chunk: Int, $perChunk: Int) {
-        MediaListCollection(
-            userId: $userId,
-            userName: $userName,
-            type: ANIME,
-            forceSingleCompletedList: false,
-            perChunk: $perChunk,
-            chunk: $chunk
-        ) {
-            hasNextChunk
-            lists {
-                name
-                isCustomList
-                entries {
-                    id
-                    mediaId
-                    status
-                    progress
-                    repeat
-                    score(format: POINT_100)
-                    notes
-                    private
-                    updatedAt
-                    startedAt { year month day }
-                    completedAt { year month day }
-                    customLists(asArray: true)
-                }
-            }
-        }
-    }"#;
-
-    let mut merged_by_media: BTreeMap<i64, (AniListEntryNode, BTreeSet<String>)> = BTreeMap::new();
-    let mut max_updated_at: i64 = 0;
-
-    for chunk in 1..=MAX_COLLECTION_CHUNKS {
-        let mut vars = Map::new();
-        if let Some(uid) = user_id_opt {
-            vars.insert("userId".to_owned(), json!(uid));
-        }
-        if let Some(ref uname) = user_name_opt {
-            vars.insert("userName".to_owned(), json!(uname));
-        }
-        vars.insert("chunk".to_owned(), json!(chunk));
-        vars.insert("perChunk".to_owned(), json!(COLLECTION_PER_CHUNK));
-
-        let data: CollectionQueryData = execute_graphql(ctx, QUERY, Value::Object(vars)).await?;
-        let Some(collection) = data.collection else {
-            break;
-        };
-
-        for list in collection.lists {
-            let list_custom_name = if list.is_custom_list {
-                list.name.filter(|s| !s.trim().is_empty())
-            } else {
-                None
-            };
-
-            for entry in list.entries {
-                if let Some(ts) = entry.updated_at {
-                    max_updated_at = max_updated_at.max(ts);
-                }
-                let entry_custom = extract_custom_lists(entry.custom_lists.as_ref());
-
-                let (_, custom_set) = merged_by_media
-                    .entry(entry.media_id)
-                    .or_insert_with(|| (entry.clone(), BTreeSet::new()));
-
-                if let Some(ref name) = list_custom_name {
-                    custom_set.insert(name.clone());
-                }
-                for name in entry_custom {
-                    custom_set.insert(name);
-                }
-            }
-        }
-
-        if !collection.has_next_chunk {
-            let entries = merged_by_media
-                .into_values()
-                .map(|(node, custom_lists)| {
-                    map_entry_to_proto(&node, custom_lists.into_iter().collect())
-                })
-                .collect();
-            return Ok((entries, max_updated_at));
-        }
-    }
-
-    Err(AniListError::Upstream(format!(
-        "AniList MediaListCollection exceeded maximum chunk limit ({MAX_COLLECTION_CHUNKS})"
-    )))
 }
 
 /// Upsert a single library entry using AniList's `SaveMediaListEntry` GraphQL mutation.
@@ -268,8 +175,17 @@ pub async fn save_media_list_entry(
     let saved = data.saved.ok_or_else(|| {
         AniListError::Upstream("SaveMediaListEntry mutation returned empty entry".into())
     })?;
-    let custom_lists = extract_custom_lists(saved.custom_lists.as_ref());
-    Ok(map_entry_to_proto(&saved, custom_lists))
+    if !entry
+        .external_id
+        .as_option()
+        .is_some_and(|id| id.value.parse().ok() == Some(saved.media_id))
+    {
+        return Err(AniListError::Upstream(
+            "mutation returned a different media ID".into(),
+        ));
+    }
+    let custom_lists = extract_custom_lists(saved.custom_lists.as_ref())?;
+    map_entry_to_proto(&saved, custom_lists)
 }
 
 /// Delete a remote AniList library entry by `ExternalId`, treating HTTP 404 / GraphQL `"Not Found"`
@@ -290,9 +206,7 @@ pub async fn delete_media_list_entry(
         ));
     }
 
-    let numeric_val: i64 = external_id.value.trim().parse().map_err(|_| {
-        AniListError::InvalidArgument(format!("non-numeric AniList ID `{}`", external_id.value))
-    })?;
+    let numeric_val = crate::mapper::anilist_id(external_id, true)?;
 
     let entry_id = if external_id.provider.eq_ignore_ascii_case("anilist_entry") {
         numeric_val
