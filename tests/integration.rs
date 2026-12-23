@@ -91,6 +91,25 @@ async fn plugin_conformance_passes_in_memory_and_over_axum_tcp() {
         .await
         .expect("axum TCP conformance must pass");
 
+    let base_uri: Uri = format!("http://{addr}").parse().expect("valid URI");
+    let lib_client = LibraryPluginServiceClient::new(
+        ServiceTransport::new(ConnectRpcService::new(build_router(
+            AniListLibraryConfig::default().with_graphql_url(format!("{base_url}/graphql")),
+        ))),
+        ClientConfig::new(base_uri).with_protocol(Protocol::Connect),
+    );
+    let caps = lib_client
+        .get_library_capabilities(GetLibraryCapabilitiesRequest::default())
+        .await
+        .expect("capabilities")
+        .into_view()
+        .to_owned_message()
+        .capabilities
+        .into_option()
+        .expect("capabilities present");
+    assert_eq!(caps.native_id_provider, "anilist");
+    assert_eq!(caps.supported_id_providers, vec!["anilist".to_owned()]);
+
     let healthz = reqwest::get(format!("http://{addr}/healthz"))
         .await
         .expect("GET /healthz");
