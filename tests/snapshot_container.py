@@ -219,6 +219,9 @@ def delta(origin, upstream, status=200, **override):
 
 def verify(origin, upstream):
     assert call(origin, BASE + "GetManifest", {})["manifest"]["id"] == "library_anilist"
+    caps = call(origin, SERVICE + "GetLibraryCapabilities", {})["capabilities"]
+    assert caps["nativeIdProvider"] == "anilist"
+    assert caps["supportedIdProviders"] == ["anilist"]
     snapshot = delta(origin, upstream)
     assert (
         upstream.chunks == [1, 2]

@@ -17,7 +17,7 @@ use suyori_contracts::suyori::plugin::v1::{
 use suyori_plugin_sdk::handler::now_timestamp;
 
 use crate::client;
-use crate::graphql::AniListError;
+use crate::graphql::{ANILIST_PROVIDER, AniListError};
 use crate::mapper::expires_at_from_delta;
 use crate::oauth;
 use crate::service::{
@@ -53,6 +53,8 @@ impl LibraryPluginService for AniListLibraryPlugin {
             supports_oauth_linking: true,
             score_max: 100,
             score_step: 1.0,
+            native_id_provider: ANILIST_PROVIDER.to_owned(),
+            supported_id_providers: vec![ANILIST_PROVIDER.to_owned()],
             ..Default::default()
         };
 
